@@ -405,6 +405,7 @@ namespace WifiAwingAutoConnect
             this.jsonSerializer = new JavaScriptSerializer();
             try
             {
+                ServicePointManager.Expect100Continue = false;
                 ServicePointManager.SecurityProtocol =
                     (SecurityProtocolType)3072 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
             }
@@ -422,13 +423,14 @@ namespace WifiAwingAutoConnect
         {
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = method;
+            req.Proxy = null;
             req.CookieContainer = cookies;
             req.UserAgent = AppConfig.UserAgent;
             req.Accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
             req.AllowAutoRedirect = true;
-            req.KeepAlive = true;
+            req.KeepAlive = false;
 
             if (!string.IsNullOrEmpty(contentType)) req.ContentType = contentType;
             if (extraHeaders != null)
@@ -471,6 +473,59 @@ namespace WifiAwingAutoConnect
                 res.FinalUrl = resp.ResponseUri != null ? resp.ResponseUri.AbsoluteUri : url;
                 res.Body = sr.ReadToEnd();
                 return res;
+            }
+        }
+
+        private static string CompactText(string raw, int maxLen)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string clean = Regex.Replace(raw, "\\s+", " ").Trim();
+            return clean.Length > maxLen ? clean.Substring(0, maxLen) + "..." : clean;
+        }
+
+        private static string ShortUrl(string url)
+        {
+            try
+            {
+                Uri u = new Uri(url);
+                return u.Host + u.AbsolutePath;
+            }
+            catch
+            {
+                return url ?? "";
+            }
+        }
+
+        private static bool IsGatewayHost(string url)
+        {
+            try
+            {
+                Uri u = new Uri(url);
+                return u.Host.Equals(AppConfig.GatewayHost, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsExternalPortalUrl(string url)
+        {
+            try
+            {
+                Uri u = new Uri(url);
+                if (!u.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+                    !u.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                string h = u.Host.ToLowerInvariant();
+                if (h == AppConfig.GatewayHost) return false;
+                if (h.EndsWith("msftconnecttest.com") || h.EndsWith("msftncsi.com") || h == "www.google.com")
+                    return false;
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -563,14 +618,39 @@ namespace WifiAwingAutoConnect
 
         private static string ExtractRedirect(string html, string baseUrl)
         {
-            Match m = Regex.Match(html, "http-equiv\\s*=\\s*[\"']refresh[\"'][^>]*content\\s*=\\s*[\"'][^\"']*url=([^\"'\\s;]+)", RegexOptions.IgnoreCase);
-            if (m.Success) return ResolveUrl(baseUrl, m.Groups[1].Value);
+            // Bắt thẻ <meta http-equiv="refresh"> không phụ thuộc thứ tự thuộc tính
+            foreach (Match m in Regex.Matches(html, "<meta\\b[^>]*>", RegexOptions.IgnoreCase))
+            {
+                string tag = m.Value;
+                if (GetAttr(tag, "http-equiv").Equals("refresh", StringComparison.OrdinalIgnoreCase))
+                {
+                    string content = GetAttr(tag, "content");
+                    Match um = Regex.Match(content, "url\\s*=\\s*['\"]?([^'\"\\s;>]+)", RegexOptions.IgnoreCase);
+                    if (um.Success) return ResolveUrl(baseUrl, um.Groups[1].Value);
+                }
+            }
 
-            m = Regex.Match(html, "window\\.location(?:\\.href)?\\s*=\\s*[\"']([^\"']+)[\"']", RegexOptions.IgnoreCase);
-            if (m.Success) return ResolveUrl(baseUrl, m.Groups[1].Value);
+            string[] jsPatterns = new string[]
+            {
+                "window\\.location(?:\\.href)?\\s*=\\s*[\"']([^\"']+)[\"']",
+                "document\\.location(?:\\.href)?\\s*=\\s*[\"']([^\"']+)[\"']",
+                "location\\.replace\\(\\s*[\"']([^\"']+)[\"']\\s*\\)",
+                "location\\.assign\\(\\s*[\"']([^\"']+)[\"']\\s*\\)"
+            };
+            foreach (string pat in jsPatterns)
+            {
+                Match m = Regex.Match(html, pat, RegexOptions.IgnoreCase);
+                if (m.Success)
+                {
+                    string candidate = ResolveUrl(baseUrl, WebUtility.HtmlDecode(m.Groups[1].Value));
+                    if (!candidate.Equals(baseUrl, StringComparison.OrdinalIgnoreCase))
+                        return candidate;
+                }
+            }
 
-            m = Regex.Match(html, "location\\.replace\\(\\s*[\"']([^\"']+)[\"']\\s*\\)", RegexOptions.IgnoreCase);
-            if (m.Success) return ResolveUrl(baseUrl, m.Groups[1].Value);
+            // Bắt trực tiếp liên kết máy chủ Awing nằm trong mã script nếu có
+            Match aw = Regex.Match(html, "https?://[A-Za-z0-9._-]*awing[A-Za-z0-9._-]*(?:/[^\"'\\s<>]*)?", RegexOptions.IgnoreCase);
+            if (aw.Success) return WebUtility.HtmlDecode(aw.Value);
 
             return null;
         }
@@ -653,17 +733,27 @@ namespace WifiAwingAutoConnect
             List<string> endpoints = new List<string>();
             Uri u = new Uri(baseUrl);
             string origin = u.Scheme + "://" + u.Authority;
-            endpoints.Add(origin + "/Home/VerifyUrl");
 
-            foreach (Match m in Regex.Matches(html, "[\"']((?:https?://[^\"']+)?/[A-Za-z0-9_/-]*(?:Verify|Authen|Connect|Submit|Login)[A-Za-z0-9_/-]*)[\"']", RegexOptions.IgnoreCase))
+            // Chỉ ghép /Home/VerifyUrl khi đã ở trên máy chủ cổng bên ngoài, không ghép vào 192.168.200.1
+            if (IsExternalPortalUrl(baseUrl))
             {
-                string cand = ResolveUrl(origin, m.Groups[1].Value);
-                try
+                endpoints.Add(origin + "/Home/VerifyUrl");
+            }
+
+            foreach (Match m in Regex.Matches(html,
+                "[\"']((?:https?://[^\"']+)?/[A-Za-z0-9_/-]*(?:VerifyUrl|Verify|Authen|Connect|Submit|GetPassword|Captive)[A-Za-z0-9_/-]*)[\"']",
+                RegexOptions.IgnoreCase))
+            {
+                string raw = m.Groups[1].Value;
+                if (raw.EndsWith(".js", StringComparison.OrdinalIgnoreCase) ||
+                    raw.EndsWith(".css", StringComparison.OrdinalIgnoreCase) ||
+                    raw.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string cand = ResolveUrl(origin, raw);
+                if (IsExternalPortalUrl(cand) && !endpoints.Contains(cand))
                 {
-                    if (new Uri(cand).Host.IndexOf("awing", StringComparison.OrdinalIgnoreCase) >= 0 && !endpoints.Contains(cand))
-                        endpoints.Add(cand);
+                    endpoints.Add(cand);
                 }
-                catch { }
             }
             return endpoints;
         }
@@ -708,50 +798,72 @@ namespace WifiAwingAutoConnect
         {
             awingUrl = null;
             awingBody = null;
-            string[] entries = new string[] { AppConfig.GatewayEntryUrl, AppConfig.PortalProbeUrl };
+            string[] entries = new string[]
+            {
+                AppConfig.GatewayEntryUrl,
+                AppConfig.GatewayLoginUrl,
+                AppConfig.PortalProbeUrl
+            };
+
+            string lastUrl = null;
+            string lastBody = null;
 
             foreach (string entry in entries)
             {
                 try
                 {
-                    HttpResult res = HttpCall(entry, "GET", null, null, null, 4000);
-                    awingUrl = res.FinalUrl;
-                    awingBody = res.Body;
+                    HttpResult res = HttpCall(entry, "GET", null, null, null, 3500);
+                    lastUrl = res.FinalUrl;
+                    lastBody = res.Body;
 
-                    if (awingUrl.IndexOf("awing", StringComparison.OrdinalIgnoreCase) >= 0)
-                        return true;
-
-                    foreach (ParsedForm f in ExtractForms(awingBody))
+                    if (IsExternalPortalUrl(res.FinalUrl))
                     {
-                        string act = ResolveUrl(awingUrl, f.Action);
-                        if (act.IndexOf("awing", StringComparison.OrdinalIgnoreCase) >= 0)
+                        awingUrl = res.FinalUrl;
+                        awingBody = res.Body;
+                        log("Trang cổng: " + ShortUrl(awingUrl));
+                        return true;
+                    }
+
+                    // 1) Trang router đã chứa sẵn mật khẩu đăng nhập cục bộ
+                    string dummyAct;
+                    Dictionary<string, string> dummyFields;
+                    if (FindRouterAuthForm(res.Body, res.FinalUrl, out dummyAct, out dummyFields))
+                    {
+                        awingUrl = res.FinalUrl;
+                        awingBody = res.Body;
+                        return true;
+                    }
+
+                    // 2) Trang router có form chuyển sang máy chủ cổng bên ngoài
+                    foreach (ParsedForm f in ExtractForms(res.Body))
+                    {
+                        string act = ResolveUrl(res.FinalUrl, f.Action);
+                        if (IsExternalPortalUrl(act))
                         {
                             Dictionary<string, string> h = new Dictionary<string, string>();
-                            h["Referer"] = awingUrl;
+                            h["Referer"] = res.FinalUrl;
+                            HttpResult r2;
                             if (f.Method == "post")
-                            {
-                                HttpResult r2 = HttpCall(act, "POST", BuildFormEncoded(f.Inputs), "application/x-www-form-urlencoded", h, 4000);
-                                awingUrl = r2.FinalUrl;
-                                awingBody = r2.Body;
-                            }
+                                r2 = HttpCall(act, "POST", BuildFormEncoded(f.Inputs), "application/x-www-form-urlencoded", h, 4000);
                             else
                             {
                                 string qs = BuildFormEncoded(f.Inputs);
                                 string target = (!string.IsNullOrEmpty(qs) && act.IndexOf('?') < 0) ? (act + "?" + qs) : act;
-                                HttpResult r2 = HttpCall(target, "GET", null, null, h, 4000);
-                                awingUrl = r2.FinalUrl;
-                                awingBody = r2.Body;
+                                r2 = HttpCall(target, "GET", null, null, h, 4000);
                             }
+                            awingUrl = r2.FinalUrl;
+                            awingBody = r2.Body;
+                            log("Chuyển form tới: " + ShortUrl(awingUrl));
                             return true;
                         }
                     }
 
-                    Dictionary<string, string> inp = ExtractAllInputs(awingBody);
-                    string chapId = inp.ContainsKey("chap-id") ? inp["chap-id"] : (inp.ContainsKey("chap_id") ? inp["chap_id"] : "");
-                    string chapCh = inp.ContainsKey("chap-challenge") ? inp["chap-challenge"] : (inp.ContainsKey("chap_challenge") ? inp["chap_challenge"] : "");
-                    if (inp.ContainsKey("serial") && inp.ContainsKey("client_mac") && inp.ContainsKey("client_ip") &&
-                        !string.IsNullOrEmpty(chapId) && !string.IsNullOrEmpty(chapCh))
+                    // 3) Trang router kiểu MikroTik chứa input ẩn serial/client_mac/client_ip
+                    Dictionary<string, string> inp = ExtractAllInputs(res.Body);
+                    if (inp.ContainsKey("serial") && inp.ContainsKey("client_mac") && inp.ContainsKey("client_ip"))
                     {
+                        string chapId = inp.ContainsKey("chap-id") ? inp["chap-id"] : (inp.ContainsKey("chap_id") ? inp["chap_id"] : "");
+                        string chapCh = inp.ContainsKey("chap-challenge") ? inp["chap-challenge"] : (inp.ContainsKey("chap_challenge") ? inp["chap_challenge"] : "");
                         Dictionary<string, string> q = new Dictionary<string, string>();
                         q["serial"] = inp["serial"];
                         q["client_mac"] = inp["client_mac"];
@@ -763,39 +875,48 @@ namespace WifiAwingAutoConnect
 
                         string target = AppConfig.FallbackAwingLogin + "?" + BuildFormEncoded(q);
                         Dictionary<string, string> h = new Dictionary<string, string>();
-                        h["Referer"] = awingUrl;
+                        h["Referer"] = res.FinalUrl;
                         HttpResult r2 = HttpCall(target, "GET", null, null, h, 4000);
                         awingUrl = r2.FinalUrl;
                         awingBody = r2.Body;
+                        log("Mở trang Awing: " + ShortUrl(awingUrl));
                         return true;
                     }
 
-                    string redir = ExtractRedirect(awingBody, awingUrl);
+                    // 4) Chuyển hướng bằng thẻ meta refresh, JS hoặc liên kết Awing nhúng
+                    string redir = ExtractRedirect(res.Body, res.FinalUrl);
                     if (!string.IsNullOrEmpty(redir))
                     {
                         Dictionary<string, string> h = new Dictionary<string, string>();
-                        h["Referer"] = awingUrl;
+                        h["Referer"] = res.FinalUrl;
                         HttpResult r2 = HttpCall(redir, "GET", null, null, h, 4000);
                         awingUrl = r2.FinalUrl;
                         awingBody = r2.Body;
+                        log("Chuyển hướng tới: " + ShortUrl(awingUrl));
                         return true;
                     }
                 }
                 catch (Exception ex)
                 {
-                    log("Lỗi mở cổng: " + ex.Message);
+                    log("Lỗi mở " + ShortUrl(entry) + ": " + ex.Message);
                 }
             }
-            return !string.IsNullOrEmpty(awingBody);
+
+            if (!string.IsNullOrEmpty(lastBody))
+            {
+                log("Kẹt tại " + ShortUrl(lastUrl) + " | HTML: " + CompactText(lastBody, 180));
+            }
+            return false;
         }
 
         private bool CallVerifyApi(List<string> endpoints, string awingUrl, string csrfToken, Action<string> log,
-            out string actionUrl, out Dictionary<string, string> fields, out object lastPayload, out string lastRaw)
+            out string actionUrl, out Dictionary<string, string> fields, out object lastPayload, out string lastRaw, out int lastStatus)
         {
             actionUrl = AppConfig.GatewayLoginUrl;
             fields = null;
             lastPayload = null;
             lastRaw = "";
+            lastStatus = 0;
 
             Uri u = new Uri(awingUrl);
             string origin = u.Scheme + "://" + u.Authority;
@@ -817,6 +938,7 @@ namespace WifiAwingAutoConnect
                 try
                 {
                     HttpResult res = HttpCall(ep, "POST", "{}", "application/json; charset=UTF-8", headers, 4000);
+                    lastStatus = res.StatusCode;
                     lastRaw = res.Body;
                     try { lastPayload = jsonSerializer.DeserializeObject(res.Body); }
                     catch { lastPayload = res.Body; }
@@ -828,6 +950,7 @@ namespace WifiAwingAutoConnect
                     {
                         string qJson = jsonSerializer.Serialize(qMap);
                         HttpResult res2 = HttpCall(ep, "POST", qJson, "application/json; charset=UTF-8", headers, 4000);
+                        lastStatus = res2.StatusCode;
                         lastRaw = res2.Body;
                         try { lastPayload = jsonSerializer.DeserializeObject(res2.Body); }
                         catch { lastPayload = res2.Body; }
@@ -835,11 +958,12 @@ namespace WifiAwingAutoConnect
                         if (ExtractAuthFromObject(lastPayload, awingUrl, out actionUrl, out fields))
                             return true;
                     }
-                    return false;
+
+                    log("API " + ShortUrl(ep) + " -> HTTP " + lastStatus);
                 }
                 catch (Exception ex)
                 {
-                    log("Lỗi gọi API: " + ex.Message);
+                    log("Lỗi API " + ShortUrl(ep) + ": " + ex.Message);
                 }
             }
             return false;
@@ -854,7 +978,6 @@ namespace WifiAwingAutoConnect
             string awingBody;
             if (!OpenAwingLanding(log, out awingUrl, out awingBody))
             {
-                log("Không tải được trang cổng.");
                 return false;
             }
 
@@ -862,20 +985,32 @@ namespace WifiAwingAutoConnect
             Dictionary<string, string> fields;
             if (!FindRouterAuthForm(awingBody, awingUrl, out actionUrl, out fields))
             {
+                if (IsGatewayHost(awingUrl))
+                {
+                    log("Trang bộ định tuyến không có form chuyển sang Awing: " + CompactText(awingBody, 160));
+                    return false;
+                }
+
                 Dictionary<string, string> awInputs = ExtractAllInputs(awingBody);
                 string csrf = awInputs.ContainsKey("__RequestVerificationToken") ? awInputs["__RequestVerificationToken"] : "";
                 List<string> endpoints = ExtractVerifyEndpoints(awingBody, awingUrl);
+                if (endpoints.Count == 0)
+                {
+                    log("Không tìm thấy API xác thực trên " + ShortUrl(awingUrl));
+                    return false;
+                }
 
                 object payload;
                 string rawResp;
-                if (!CallVerifyApi(endpoints, awingUrl, csrf, log, out actionUrl, out fields, out payload, out rawResp))
+                int apiStatus;
+                if (!CallVerifyApi(endpoints, awingUrl, csrf, log, out actionUrl, out fields, out payload, out rawResp, out apiStatus))
                 {
                     if (stopEvent.WaitOne(0)) return false;
 
                     string nextUrl = ExtractNextAdUrl(payload, awingUrl);
                     if (!string.IsNullOrEmpty(nextUrl) && !nextUrl.Equals(awingUrl, StringComparison.OrdinalIgnoreCase))
                     {
-                        log("Nạp bước quảng cáo trung gian...");
+                        log("Nạp bước quảng cáo: " + ShortUrl(nextUrl));
                         try
                         {
                             Dictionary<string, string> h = new Dictionary<string, string>();
@@ -884,20 +1019,26 @@ namespace WifiAwingAutoConnect
                             awingUrl = nr.FinalUrl;
                             awingBody = nr.Body;
                             FindRouterAuthForm(awingBody, awingUrl, out actionUrl, out fields);
+                            endpoints = ExtractVerifyEndpoints(awingBody, awingUrl);
                         }
                         catch { }
                     }
 
                     if (fields == null)
                     {
+                        if (apiStatus == 404)
+                        {
+                            log("Cổng đổi đường dẫn API. Phản hồi: " + CompactText(rawResp, 120));
+                            return false;
+                        }
+
                         int waitMs = ExtractAdWaitMs(!string.IsNullOrEmpty(rawResp) ? rawResp : awingBody);
                         log(string.Format("Đang chờ quảng cáo {0:0.0} giây...", waitMs / 1000.0));
                         if (stopEvent.WaitOne(waitMs)) return false;
 
-                        if (!CallVerifyApi(endpoints, awingUrl, csrf, log, out actionUrl, out fields, out payload, out rawResp))
+                        if (!CallVerifyApi(endpoints, awingUrl, csrf, log, out actionUrl, out fields, out payload, out rawResp, out apiStatus))
                         {
-                            string snippet = rawResp.Length > 100 ? rawResp.Substring(0, 100) : rawResp;
-                            log("Không lấy được mật khẩu. Phản hồi: " + snippet);
+                            log("Không lấy được mật khẩu. Phản hồi: " + CompactText(rawResp, 140));
                             return false;
                         }
                     }
@@ -973,6 +1114,8 @@ namespace WifiAwingAutoConnect
                 {
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create(urls[i]);
                     req.Method = "GET";
+                    req.Proxy = null;
+                    req.KeepAlive = false;
                     req.Timeout = timeoutMs;
                     req.ReadWriteTimeout = timeoutMs;
                     req.AllowAutoRedirect = false;
@@ -1353,7 +1496,6 @@ namespace WifiAwingAutoConnect
 
         private void BuildUi(UserSettings settings)
         {
-            // Khối 1: Trạng thái & đếm ngược trực tiếp
             RoundedCard statusCard = new RoundedCard();
             statusCard.Location = new Point(14, 14);
             statusCard.Size = new Size(332, 66);
@@ -1403,7 +1545,6 @@ namespace WifiAwingAutoConnect
             };
             statusCard.Controls.Add(btnCheck);
 
-            // Khối 2: Thanh tác vụ nhanh
             FlatButton btnReset = new FlatButton();
             btnReset.Text = "Đặt lại 15:00";
             btnReset.Location = new Point(14, 88);
@@ -1437,7 +1578,6 @@ namespace WifiAwingAutoConnect
             btnQuit.Click += delegate { QuitApp(); };
             this.Controls.Add(btnQuit);
 
-            // Khối 3: Cài đặt công tắc gạt
             RoundedCard settingsCard = new RoundedCard();
             settingsCard.Location = new Point(14, 126);
             settingsCard.Size = new Size(332, 174);
@@ -1510,7 +1650,6 @@ namespace WifiAwingAutoConnect
             btnSaveWarn.Click += delegate { SaveWarnSeconds(); };
             settingsCard.Controls.Add(btnSaveWarn);
 
-            // Khối 4: Nhật ký gọn
             RoundedCard logCard = new RoundedCard();
             logCard.Location = new Point(14, 310);
             logCard.Size = new Size(332, 146);
@@ -1525,6 +1664,23 @@ namespace WifiAwingAutoConnect
             logHdr.Location = new Point(12, 8);
             logHdr.AutoSize = true;
             logCard.Controls.Add(logHdr);
+
+            Label copyLog = new Label();
+            copyLog.Text = "Chép";
+            copyLog.Font = new Font("Segoe UI", 8F);
+            copyLog.ForeColor = AppConfig.MutedColor;
+            copyLog.BackColor = AppConfig.CardColor;
+            copyLog.Cursor = Cursors.Hand;
+            copyLog.Location = new Point(256, 7);
+            copyLog.AutoSize = true;
+            copyLog.Click += delegate
+            {
+                if (!string.IsNullOrEmpty(logBox.Text))
+                {
+                    try { Clipboard.SetText(logBox.Text); } catch { }
+                }
+            };
+            logCard.Controls.Add(copyLog);
 
             Label clearLog = new Label();
             clearLog.Text = "Xóa";
@@ -1769,7 +1925,7 @@ namespace WifiAwingAutoConnect
                     {
                         NotifyUser(string.Format("Thất bại {0} lần liên tiếp. Xem nhật ký.", consecutiveFailures));
                     }
-                    SleepInterruptible(1200);
+                    SleepInterruptible(1500);
                 }
                 catch (Exception ex)
                 {
